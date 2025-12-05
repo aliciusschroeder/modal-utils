@@ -10,18 +10,24 @@ import atexit
 import signal
 import sys
 import threading
+import time
 import weakref
-import modal
-
 from dataclasses import dataclass, field
-from typing import Optional, Union, Any
+from queue import Empty, Queue
+from typing import Any, Optional, Union
+
+import modal
 from modal.container_process import ContainerProcess as _ContainerProcess
+from modal.io_streams import StreamReader as _StreamReader
 from pydantic import BaseModel, ConfigDict
 
 from .helpers.cast_volumes import T_SANDBOX_VOLUMES
+
 # endregion
 
 ContainerProcess = _ContainerProcess[str]
+StreamReader = _StreamReader[str]
+PIPE = modal.stream_type.StreamType.PIPE
 
 DEFAULT_TIMEOUT_SEC = 600
 DEFAULT_IDLE_TIMEOUT_SEC = 300
@@ -104,27 +110,42 @@ class PortConfig(BaseModel):
 
 
 # region === Internal Classes and Helpers ===
+
+
 @dataclass
 class TaskOutput:
     """Container for task output streams."""
+    stdout_queue = Queue()
+    stderr_queue = Queue()
     stdout: str = ""
     stderr: str = ""
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def append_stdout(self, text: str):
         """Thread-safe append to stdout."""
-        with self._lock:
-            self.stdout += text
+        self.stdout_queue.put(text)
 
     def append_stderr(self, text: str):
         """Thread-safe append to stderr."""
-        with self._lock:
-            self.stderr += text
+        self.stderr_queue.put(text)
 
     def get_snapshot(self) -> tuple[str, str]:
         """Get a thread-safe snapshot of current output."""
-        with self._lock:
-            return self.stdout, self.stderr
+        while not self.stdout_queue.empty():
+            try:
+                chunk = self.stdout_queue.get_nowait()
+                self.stdout += chunk
+            except Empty:
+                break
+
+        while not self.stderr_queue.empty():
+            try:
+                chunk = self.stderr_queue.get_nowait()
+                self.stderr += chunk
+            except Empty:
+                break
+
+        return self.stdout, self.stderr
 
 
 @dataclass
@@ -395,16 +416,22 @@ class SandboxTaskRunner:
 
             del self._tasks[name]
 
-    def _read_stream(self, stream, append_func, stop_event: threading.Event):
+    def _read_stream(self, stream: StreamReader, append_func, stop_event: threading.Event, debug: bool = False):
         """Read from a stream and append to output buffer."""
+        if debug:
+            print(f"[DEBUG] Stream reader started")
         try:
             for chunk in stream:
+                if debug:
+                    print(f"[DEBUG] Got chunk: {repr(chunk)}")
                 if stop_event.is_set():
                     break
                 append_func(chunk)
+            if debug:
+                print(f"[DEBUG] Stream iteration finished")
         except Exception as e:
-            # Stream closed or error - this is expected when process ends
-            pass
+            if debug:
+                print(f"[DEBUG] Stream exception: {e}")
 
     def _run_task_loop(self, task: TaskState):
         """Internal loop that runs a task and restarts it when it finishes."""
@@ -421,7 +448,15 @@ class SandboxTaskRunner:
 
             try:
                 # Execute the command
-                task.process = self._sandbox.exec(*task.command)
+                task.process = self._sandbox.exec(
+                    *task.command,
+                    stdout=PIPE,
+                    stderr=PIPE,
+                    text=True,  # Encode output as text
+                    # -1 means unbuffered, 1 means line-buffered (only available if `text=True`).
+                    bufsize=1,
+                    pty=True,  # Enable a PTY for the command
+                )
 
                 # Create stop event for stream readers
                 stop_event = threading.Event()
