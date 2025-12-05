@@ -46,10 +46,22 @@ def _register_cleanup():
     def handler(signum=None, frame=None):
         for runner in list(_active_runners):
             try:
-                runner.shutdown(timeout=2.0)
-            except Exception as e:
-                print(
-                    f"Warning: Exception during SandboxTaskRunner shutdown event: {e}")
+                with runner._cleaned_up_lock:
+                    if runner._cleaned_up:
+                        continue
+                    runner.shutdown(timeout=2.0)
+            except (RuntimeError, TypeError):
+                # Suppress errors that occur during interpreter shutdown
+                # (e.g., "cannot schedule new futures after shutdown",
+                # "can't create new thread at interpreter shutdown")
+                pass
+            except Exception:
+                pass  # Suppress all other errors during cleanup
+            try:
+                if runner._sandbox is not None and runner._sandbox.poll() is None:
+                    runner._sandbox.terminate()
+            except Exception:
+                pass
         if signum:
             sys.exit(0)
 
@@ -107,7 +119,6 @@ class PortConfig(BaseModel):
     encrypted: bool = True
 
 # endregion
-
 
 # region === Internal Classes and Helpers ===
 
@@ -212,6 +223,8 @@ class SandboxTaskRunner:
         self._port_config = port_config
         self._tasks: dict[str, TaskState] = {}
         self._lock = threading.Lock()
+        self._cleaned_up = False
+        self._cleaned_up_lock = threading.RLock()
         self._shutdown_event = threading.Event()
         self._sandbox: Optional[modal.Sandbox] = None
         self._tunnel_info: Optional[dict] = None
@@ -238,9 +251,9 @@ class SandboxTaskRunner:
             self._sandbox = modal.Sandbox.create(
                 *self._config.args, **create_kwargs)
         else:
-            # Create sandbox with sleep infinity to keep it alive
-            self._sandbox = modal.Sandbox.create(
-                "sleep", "infinity", **create_kwargs)
+            # Create sandbox without args
+            # self._sandbox = modal.Sandbox.create("sleep", "infinity", **create_kwargs)
+            self._sandbox = modal.Sandbox.create(**create_kwargs)
 
         # Get tunnel info if port is configured
         if self._port_config:
@@ -659,7 +672,10 @@ class SandboxTaskRunner:
         # Collect running task threads
         task_threads = []
 
-        with self._lock:
+        with self._cleaned_up_lock:
+            if self._cleaned_up:
+                return
+
             for task in self._tasks.values():
                 task.running = False
 
@@ -670,32 +686,29 @@ class SandboxTaskRunner:
                 if task._stderr_thread and task._stderr_thread.is_alive():
                     task_threads.append(task._stderr_thread)
 
-        # Wait for all task threads to finish with timeout
-        deadline = threading.Event()
-        wait_thread = threading.Thread(
-            target=self._wait_for_threads,
-            args=(task_threads, deadline),
-            daemon=True,
-        )
+            # Wait for all task threads to finish with timeout (synchronous to avoid
+            # creating new threads during interpreter shutdown)
+            remaining_timeout = timeout
+            for thread in task_threads:
+                if remaining_timeout <= 0:
+                    break
+                start_time = time.monotonic()
+                try:
+                    thread.join(timeout=min(remaining_timeout, 0.5))
+                except Exception:
+                    pass  # Ignore errors during shutdown
+                elapsed = time.monotonic() - start_time
+                remaining_timeout -= elapsed
 
-        wait_thread.start()
-        wait_thread.join(timeout=timeout)
-        deadline.set()  # Signal to stop waiting if still running
+            # Terminate the sandbox
+            if self._sandbox is not None and self._sandbox.poll() is None:
+                try:
+                    self._sandbox.terminate()
+                except Exception as e:
+                    print(f"Error terminating sandbox: {e}")
+                self._sandbox = None
 
-        # Terminate the sandbox
-        if self._sandbox is not None:
-            try:
-                self._sandbox.terminate()
-            except Exception as e:
-                print(f"Error terminating sandbox: {e}")
-            self._sandbox = None
-
-    def _wait_for_threads(self, threads: list[threading.Thread], deadline: threading.Event):
-        """Helper to wait for multiple threads to finish."""
-        for thread in threads:
-            if deadline.is_set():
-                break
-            thread.join(timeout=0.5)
+            self._cleaned_up = True
 
     @property
     def is_running(self) -> bool:
@@ -708,6 +721,9 @@ class SandboxTaskRunner:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Context manager exit - ensures sandbox is shut down."""
+        with self._cleaned_up_lock:
+            if self._cleaned_up:
+                return
         try:
             self.shutdown()
         except Exception:
@@ -716,6 +732,9 @@ class SandboxTaskRunner:
 
     def __del__(self):
         """Destructor to ensure sandbox is shut down."""
+        with self._cleaned_up_lock:
+            if self._cleaned_up:
+                return
         try:
             self.shutdown(timeout=1.0)
         except Exception:
