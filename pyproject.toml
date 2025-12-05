@@ -5,4 +5,4 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "modal_utils"
 version = "0.1.0"
-dependencies = ["modal"]
+dependencies = ["modal>=1.1.0,<2", "pydantic>=2.0.0,<3"]
