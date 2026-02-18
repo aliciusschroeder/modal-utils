@@ -21,7 +21,7 @@ from modal.container_process import ContainerProcess as _ContainerProcess
 from modal.io_streams import StreamReader as _StreamReader
 from pydantic import BaseModel, ConfigDict
 
-from .helpers.cast_volumes import T_SANDBOX_VOLUMES
+from .helpers.volumes import T_SANDBOX_VOLUMES
 
 # endregion
 
@@ -29,8 +29,8 @@ ContainerProcess = _ContainerProcess[str]
 StreamReader = _StreamReader[str]
 PIPE = modal.stream_type.StreamType.PIPE
 
-DEFAULT_TIMEOUT_SEC = 600
-DEFAULT_IDLE_TIMEOUT_SEC = 300
+DEFAULT_TIMEOUT_SEC = 12 * 60 * 60
+DEFAULT_IDLE_TIMEOUT_SEC = 60
 
 # region === Global Sandbox Registry & Cleanup ===
 
@@ -65,10 +65,14 @@ def _register_cleanup():
         if signum:
             sys.exit(0)
 
-    signal.signal(signal.SIGINT, handler)
-    signal.signal(signal.SIGTERM, handler)
-    atexit.register(handler)
-    _cleanup_initialized = True
+    try:
+        signal.signal(signal.SIGINT, handler)
+        signal.signal(signal.SIGTERM, handler)
+        atexit.register(handler)
+        _cleanup_initialized = True
+    except ValueError:
+        # Signals can only be registered in the main thread
+        pass
 
 # endregion
 
@@ -209,6 +213,7 @@ class SandboxTaskRunner:
         sandbox_config: SandboxConfig,
         port_config: Optional[PortConfig] = None,
         app: Optional[modal.App] = None,
+        shutdown_sb_on_max_retries: bool = True,
     ):
         """
         Initialize the SandboxTaskRunner.
@@ -221,6 +226,7 @@ class SandboxTaskRunner:
         """
         self._config = sandbox_config
         self._port_config = port_config
+        self._shutdown_sb_on_max_retries = shutdown_sb_on_max_retries
         self._tasks: dict[str, TaskState] = {}
         self._lock = threading.Lock()
         self._cleaned_up = False
@@ -228,6 +234,7 @@ class SandboxTaskRunner:
         self._shutdown_event = threading.Event()
         self._sandbox: Optional[modal.Sandbox] = None
         self._tunnel_info: Optional[dict] = None
+        self._sandbox_monitor_thread: Optional[threading.Thread] = None
 
         # Get or create the app
         if app is None:
@@ -238,6 +245,9 @@ class SandboxTaskRunner:
         # Create the sandbox
         self._create_sandbox()
 
+        # Start the sandbox monitor thread
+        self._start_sandbox_monitor()
+
         # Register for global cleanup
         _active_runners.add(self)
         _register_cleanup()
@@ -247,13 +257,13 @@ class SandboxTaskRunner:
         create_kwargs = self._parse_sandbox_config()
 
         # Create the sandbox
-        if self._config.args:
-            self._sandbox = modal.Sandbox.create(
-                *self._config.args, **create_kwargs)
-        else:
-            # Create sandbox without args
-            # self._sandbox = modal.Sandbox.create("sleep", "infinity", **create_kwargs)
-            self._sandbox = modal.Sandbox.create(**create_kwargs)
+        with modal.enable_output():
+            if self._config.args:
+                self._sandbox = modal.Sandbox.create(
+                    *self._config.args, **create_kwargs)
+            else:
+                # Create sandbox without args
+                self._sandbox = modal.Sandbox.create(**create_kwargs)
 
         # Get tunnel info if port is configured
         if self._port_config:
@@ -337,6 +347,55 @@ class SandboxTaskRunner:
                 create_kwargs["unencrypted_ports"] = [self._port_config.port]
 
         return create_kwargs
+
+    def _start_sandbox_monitor(self):
+        """Start a background thread to monitor sandbox health."""
+        poll_interval = max(self._config.timeout / 3, 1.0)  # At least 1 second
+        self._sandbox_monitor_thread = threading.Thread(
+            target=self._sandbox_monitor_loop,
+            args=(poll_interval,),
+            daemon=True,
+        )
+        self._sandbox_monitor_thread.start()
+
+    def _sandbox_monitor_loop(self, poll_interval: float):
+        """
+        Monitor the sandbox and notify if it exits unexpectedly.
+
+        Args:
+            poll_interval: How often to poll the sandbox status (in seconds).
+        """
+        while not self._shutdown_event.is_set():
+            # Wait for the poll interval, but check shutdown event periodically
+            if self._shutdown_event.wait(timeout=poll_interval):
+                # Shutdown was requested, exit the monitor loop
+                return
+
+            # Check if sandbox has exited
+            if self._sandbox is None:
+                return
+
+            exit_code = safe_poll(self._sandbox)
+            if exit_code is not None:
+                # Sandbox has exited unexpectedly
+                print(f"[SandboxTaskRunner] Sandbox exited with code {exit_code}")
+
+                # Stop all running tasks
+                with self._lock:
+                    task_names = list(self._tasks.keys())
+
+                for name in task_names:
+                    try:
+                        task = self._tasks.get(name)
+                        if task and task.running:
+                            print(f"[SandboxTaskRunner] Terminating task '{name}' due to sandbox exit")
+                            task.running = False
+                    except Exception as e:
+                        print(f"[SandboxTaskRunner] Error stopping task '{name}': {e}")
+
+                # Trigger shutdown
+                self._shutdown_event.set()
+                return
 
     @property
     def sandbox(self) -> Optional[modal.Sandbox]:
@@ -455,14 +514,22 @@ class SandboxTaskRunner:
             # Check if we've exceeded max restarts
             if task.max_restarts is not None and task.restart_count > task.max_restarts:
                 print(
-                    f"Task '{task.name}' exceeded max restarts ({task.max_restarts}). Shutting down sandbox.")
-                self.shutdown()
+                    f"Task '{task.name}' exceeded max restarts ({task.max_restarts}).")
+                if self._shutdown_sb_on_max_retries:
+                    print("Shutting down sandbox.")
+                    self.shutdown()
                 return
 
             try:
                 # Execute the command
+                command = [
+                    "bash",
+                    "-c",
+                    " ".join(task.command),
+                ]
+                print(f"Running command: {command}")
                 task.process = self._sandbox.exec(
-                    *task.command,
+                    *command,
                     stdout=PIPE,
                     stderr=PIPE,
                     text=True,  # Encode output as text
@@ -668,6 +735,10 @@ class SandboxTaskRunner:
             timeout: Maximum time to wait for tasks to stop.
         """
         self._shutdown_event.set()
+
+        # Wait for monitor thread to finish
+        if self._sandbox_monitor_thread and self._sandbox_monitor_thread.is_alive():
+            self._sandbox_monitor_thread.join(timeout=1.0)
 
         # Collect running task threads
         task_threads = []
