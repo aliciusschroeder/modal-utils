@@ -18,6 +18,9 @@ def install_multiple(
         image = apt_install_network_and_data_transfer(image)
     if uv:
         image = install_uv(image, set_default_python=uv_default_python)
+
+    image = image.shell(["/bin/bash", "-l", "-c"]).entrypoint([]).cmd([])
+
     return image
 
 
@@ -82,4 +85,5 @@ def install_uv(
         image = image.run_commands(
             f"/root/.local/bin/uv python install {set_default_python} --default",
         )
-    return image.dockerfile_commands("ENV PATH=/root/.local/bin:$PATH")
+    return image.dockerfile_commands("ENV PATH=/root/.local/bin:$PATH").run_commands("""SCRIPTS_PATH=$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))') && \
+echo export PATH="$SCRIPTS_PATH:\\$PATH" >> ~/.bashrc""")

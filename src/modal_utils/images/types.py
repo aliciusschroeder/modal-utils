@@ -5,6 +5,13 @@ import modal
 
 from ..helpers.registry import Registry
 
+BUILDER_APP_PREFIX = "imgb-"
+
+
+def _get_builder_app(image_name: str) -> modal.App:
+    app_name = f"{BUILDER_APP_PREFIX}{image_name}"
+    return modal.App.lookup(app_name, create_if_missing=True)
+
 
 @dataclass
 class ImageItem:
@@ -22,8 +29,23 @@ class ImageItem:
     is_built: bool = field(default=False, init=False)
     is_build_failed: bool = field(default=False, init=False)
 
-    def build(self, app: modal.App, show_output: bool = True) -> tuple[str, str]:
+    def build(
+        self,
+        app: modal.App | None = None,
+        show_output: bool = True,
+    ) -> tuple[str, str]:
+        """
+        Builds the image using the provided app. If the image is already built, it will skip the build process.
+        Args:
+            app (modal.App): The Modal app to use for building the image. If None, it will use or create a builder app based on the image name.
+            show_output (bool): Whether to show the build output in the console. Defaults to True.
+        Returns:
+            tuple[str, str]: [name, id] - A tuple containing the image name and its ID after building.
+        Raises:
+            Exception: If the build process fails, it will raise the exception and mark the build as failed.
+        """
         try:
+            app = app or self.builder_app
             self.image = self.image_fn() if self.image is None else self.image
             if show_output:
                 with modal.enable_output():
@@ -54,9 +76,16 @@ class ImageItem:
             raise ValueError("Image build failed previously.")
         return modal.Image.from_id(self.id)
 
+    @property
+    def builder_app(self) -> modal.App:
+        return _get_builder_app(image_name=self.name)
+
     def __call__(
         self, source: Literal["from_id", "image_fn", "image"] = "from_id"
     ) -> modal.Image:
+        if not self.is_built and not self.is_build_failed:
+            self.build()
+
         if source == "from_id":
             return self.image_from_id
         elif source == "image_fn":
@@ -68,7 +97,9 @@ class ImageItem:
         else:
             raise ValueError(f"Invalid source '{source}' for ImageItem call.")
 
+
 ImageRegistry = Registry[str, ImageItem]
+
 
 @dataclass
 class ImageCollection:
@@ -156,6 +187,3 @@ class ImageCollection:
         for item in other.images:
             self.add_item(item)
         return self
-
-
-

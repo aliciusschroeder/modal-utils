@@ -1,5 +1,7 @@
 from dataclasses import dataclass, field
 
+import modal
+
 from .envs import CommonEnvs
 from .secrets import CommonSecrets, SecretInfo
 from .secrets import Secrets as CommonSecretsEnum
@@ -22,11 +24,22 @@ DF = {
 
 @dataclass
 class Commons:
+    """
+    A class to hold common configuration for Modal functions, including environment variables, secrets, and volumes.
+
+    Example usage:
+    ```python
+    config = Commons()
+    env, secrets, volumes = config.env_secrets_volumes
+    ```
+    """
+
     use_huggingface: bool = field(default=True)
     hf_token: str | None = field(default=None)
     hf_volume_name: str = field(default=DF["hf_volume_name"])
     hf_volume_path: str = field(default=DF["hf_volume_path"])
     hf_home_path: str = field(default=DF["hf_home_path"])
+    hf_cache_path: str = field(default=DF["hf_home_path"] + DF["hf_cache_suffix"])
 
     use_torch: bool = field(default=True)
     torch_cache_volume_name: str = field(default=DF["torch_cache_volume_name"])
@@ -77,7 +90,9 @@ class Commons:
         return secrets
 
     @property
-    def env_secrets_volumes(self):
+    def env_secrets_volumes(
+        self,
+    ) -> tuple[dict[str, str], list[modal.Secret], dict[str, modal.volume.Volume]]:
         return (
             self.base_env.build_without_none(),
             self.secrets.build(),

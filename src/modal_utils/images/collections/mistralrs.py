@@ -6,9 +6,9 @@ image_registry(
     "mistralrs-base",
     ImageItem(
         name="mistralrs-base",
-        depends_on="cu129-base",
+        depends_on="cu129-devel",
         image_fn=lambda: (
-            image_registry.get("cu129-base")()
+            image_registry.get("cu129-devel")()
             .uv_pip_install("mistralrs-cuda")
             .uv_pip_install("mistralrs-cuda")
             .run_commands(

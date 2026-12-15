@@ -11,12 +11,7 @@ dependencies = [
     "tqdm>=4.67.0",
     "click>=8.0.0",
 ]
-# min 3.10 for modal
-# min 3.12 for src\modal_utils\helpers\registry.py:5:15
-requires-python = ">=3.10,<3.15"
+requires-python = ">=3.12,<3.15"
 
 [dependency-groups]
-dev = [
-    "ruff>=0.15.1",
-    "ty>=0.0.17",
-]
+dev = ["ruff>=0.15.1", "ty>=0.0.17"]
